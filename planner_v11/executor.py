@@ -20,6 +20,8 @@ Autoritativní zdroje:
      realtime ekonomika rozšířit jen při bezpečném fázovém headroomu.
 
 Changelog:
+- v3.5 (2026-10-23): Store numeric EV completion price and delivered energy
+  as dedicated JSONL fields for downstream processing.
 - v3.4 (2026-10-23): Reconstruct closed EV session grid cost from timestamped
   wallbox/GoodWe samples and actual historical spot prices when forecast slots
   no longer cover the session.
@@ -81,7 +83,7 @@ from lib import prices as price_data
 
 
 SCHEMA_VERSION = 10
-VERSION = "3.4"
+VERSION = "3.5"
 MODEL_VERSION = "11-executor-v1"
 
 PLANNER_DIR = Path(__file__).resolve().parent
@@ -353,8 +355,11 @@ def estimate_ev_session_cost_czk(
 
 
 def append_ev_completion_log(path: Path, *, now: datetime, message: str, session_state: dict, cost_czk: Optional[int]) -> None:
+    energy_kwh = _float_or_none(session_state.get("delivered_kwh"))
     payload = {
         "ts": now.isoformat(timespec="seconds"),
+        "price": cost_czk,
+        "energy_kWh": energy_kwh,
         "message": message,
     }
     append_jsonl(path, payload)

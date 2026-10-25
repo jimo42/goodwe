@@ -444,7 +444,12 @@ def test_completion_notifications_are_retry_safe_and_mark_persisted_state():
     assert session["completion_notification_sent_at"] == now.isoformat()
     assert session["estimated_cost_czk"] == 43
     assert len(completion_lines) == 1
-    assert json.loads(completion_lines[0])["message"] == "Auto je nabité, spotřeba 7.9 kWh. Cena 43 Kč."
+    logged_completion = json.loads(completion_lines[0])
+    assert logged_completion["message"] == "Auto je nabité, spotřeba 7.9 kWh. Cena 43 Kč."
+    assert logged_completion["price"] == 43
+    assert logged_completion["energy_kWh"] == 7.9
+    assert isinstance(logged_completion["price"], (int, float))
+    assert isinstance(logged_completion["energy_kWh"], (int, float))
     assert executor.soc_deviation_alert_message("SOC_DEVIATION_BELOW_27.0_PCT_POINTS") == (
         "FVE ALERT: významná odchylka: SOC je o 27.0 % pod plánem"
     )
