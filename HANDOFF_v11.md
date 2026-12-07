@@ -1,3 +1,29 @@
+## Update 2026-12-07 — odhadovaná cena ve zprávě o posunu nabíjecího okna
+
+- Požadavek: zpráva `FVE INFO: doporučený plán nabíjení auta se významně změnil...`
+  nově končí větou `Odhadovaná cena: X Kč.` (stejně jako potvrzení při prvním
+  zadání požadavku).
+- Nasazeno do `/home/automatization/goodwe/planner_v11`: nový `lib/ev_cost.py 1.0`
+  (výpočet ceny přesunut z `whatsapp_request_worker.py`, PV se bere jako zdarma,
+  zbytek se ocení importní cenou slotu), `planner.py 1.11` (cena do zprávy, plán
+  se předává do `send_ev_schedule_change_alerts` přes volitelný parametr
+  `forecast`), `whatsapp_request_worker.py 1.10` (jen deleguje na `lib/ev_cost.py`,
+  chování beze změny), `tests/test_planner.py` (2 nové testy: zpráva s cenou 8 Kč,
+  zpráva bez ceny když forecast chybí nebo okno nemá oceněný slot).
+- Pokud se cenu nepodaří spočítat, zpráva zůstává v původním tvaru bez ceny.
+  Práh posunu 60 min, deduplikace a ukládání oznámeného startu se nezměnily.
+- Ověření: `py_compile` + 39/39 cílených testů (planner alerty/EV schedule a celý
+  `test_whatsapp_request_worker.py`) v izolované kopii i na produkčním stromě.
+  Celý `run_manual.py` nebyl použit jako gate. Ruční produkční `planner.py` po
+  nasazení skončil `optimal`, 192 slotů, 7,5 s.
+- Po nasazení byl jednorázově odeslán aktuální plán s cenou: okno
+  `8. 12. 2026 04:15–07:45`, `Odhadovaná cena: 81 Kč` (jednorázová zpráva mimo
+  alert state, `requests.json` ani deduplikace se nezměnily).
+- Backup před nasazením:
+  `/home/automatization/goodwe/backups/ev_cost_in_change_alert_20261207_180303`.
+- Upozornění: server `HANDOFF_v11.md` má vedoucí záznam z 2026-09-04, novější
+  update zde nebyly; lokální kopie v `c:\$jimo\sejfik` se od serveru liší.
+
 ## Update 2026-09-04 — boiler redesign suite cleanup
 
 - Opraveny dvě dlouhodobé regrese ve full `tests/run_manual.py`:

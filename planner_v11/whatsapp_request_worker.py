@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Process validated WhatsApp requests from the spool into planner_v11.
 
-VERSION = "1.9"
+VERSION = "1.10"
 
 Changelog:
+- v1.10 (2026-12-07): Delegate the EV cost estimate to the shared
+  `lib/ev_cost.py` (identical behavior) so the planner can reuse it.
 - v1.9 (2026-09-15): Send a final WhatsApp result after standalone `replan`
   commands finish, including failure notifications.
 - v1.8 (2026-09-04): Accept validated `replan` WhatsApp commands and omit the
@@ -46,13 +48,13 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from lib import request_store
+from lib import ev_cost, request_store
 
 
 MAX_EV_SESSION_KWH = 9.0
 
 
-VERSION = "1.9"
+VERSION = "1.10"
 
 PLANNER_REPLAN_MAX_ATTEMPTS = 2
 PLANNER_REPLAN_RETRY_SECONDS = 5.0
@@ -445,57 +447,15 @@ def _float_or_none(value: Any) -> float | None:
 
 
 def _slot_ev_grid_kwh(slot: dict[str, Any]) -> float:
-    """Estimate how much planned EV energy is imported from grid in one slot.
+    """Kept for backward compatibility; the logic lives in lib/ev_cost.py."""
 
-    Planned forecast stores aggregate slot flows, not an explicit `grid_to_ev`
-    variable.  For the user-facing estimate we treat PV as free and allocate it
-    to non-EV load first; the remaining EV energy is priced at the slot import
-    tariff.  This keeps the value close to the actual bill while avoiding
-    charging for PV self-consumption.
-    """
-
-    ev_kwh = max(0.0, _float_or_none(slot.get("ev_load_kwh")) or 0.0)
-    if ev_kwh <= 0.0:
-        return 0.0
-    grid_import = max(0.0, _float_or_none(slot.get("grid_import_kwh")) or 0.0)
-    pv = max(0.0, _float_or_none(slot.get("pv_estimate_kwh")) or 0.0)
-    non_ev_load = max(
-        0.0,
-        (_float_or_none(slot.get("fixed_load_kwh")) or 0.0)
-        + (_float_or_none(slot.get("pool_load_kwh")) or 0.0)
-        + (_float_or_none(slot.get("additional_load_kwh")) or 0.0)
-        + (_float_or_none(slot.get("boiler_hard_kwh")) or 0.0)
-        + (_float_or_none(slot.get("boiler_opportunistic_kwh")) or 0.0),
-    )
-    pv_available_for_ev = max(0.0, pv - non_ev_load)
-    estimated_grid_ev = max(0.0, ev_kwh - pv_available_for_ev)
-    return min(ev_kwh, grid_import, estimated_grid_ev)
+    return ev_cost.slot_ev_grid_kwh(slot)
 
 
 def estimate_ev_planned_cost_czk(forecast: Any, start: Any, end: Any) -> int | None:
-    if not isinstance(forecast, dict) or not start or not end:
-        return None
-    start_dt = parse_optional_dt(start)
-    end_dt = parse_optional_dt(end)
-    if start_dt is None or end_dt is None:
-        return None
-    total = 0.0
-    priced = False
-    for slot in forecast.get("slots", []):
-        if not isinstance(slot, dict):
-            continue
-        slot_start = parse_optional_dt(slot.get("slot_start"))
-        if slot_start is None or not (start_dt <= slot_start < end_dt):
-            continue
-        price = _float_or_none(slot.get("import_price_czk_kwh"))
-        if price is None:
-            continue
-        ev_grid_kwh = _slot_ev_grid_kwh(slot)
-        if ev_grid_kwh <= 0.0:
-            continue
-        total += ev_grid_kwh * price
-        priced = True
-    return int(round(total)) if priced else None
+    """Kept for backward compatibility; the logic lives in lib/ev_cost.py."""
+
+    return ev_cost.estimate_ev_planned_cost_czk(forecast, start, end)
 
 
 def describe_request(item: dict[str, Any], forecast: Any = None) -> str:

@@ -661,6 +661,83 @@ def test_ev_schedule_change_ignores_59_minutes_and_alerts_exactly_60_both_direct
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def _ev_forecast_with_cost():
+    """Two 15 min slots, 1 kWh EV each, no PV, grid imports 1 kWh at 3 and 5 CZK/kWh."""
+    return {"slots": [
+        {
+            "slot_start": "2026-08-05T10:00:00+02:00", "ev_load_kwh": 1.0, "grid_import_kwh": 1.0,
+            "import_price_czk_kwh": 3.0, "pv_estimate_kwh": 0.0, "fixed_load_kwh": 0.0,
+        },
+        {
+            "slot_start": "2026-08-05T10:15:00+02:00", "ev_load_kwh": 1.0, "grid_import_kwh": 1.0,
+            "import_price_czk_kwh": 5.0, "pv_estimate_kwh": 0.0, "fixed_load_kwh": 0.0,
+        },
+        {   # outside the announced window, must not be priced
+            "slot_start": "2026-08-05T10:30:00+02:00", "ev_load_kwh": 1.0, "grid_import_kwh": 1.0,
+            "import_price_czk_kwh": 100.0, "pv_estimate_kwh": 0.0, "fixed_load_kwh": 0.0,
+        },
+    ]}
+
+
+def test_ev_schedule_change_message_includes_estimated_price_when_forecast_given():
+    cfg = _cfg()
+    now = datetime.fromisoformat("2026-08-04T00:30:00+02:00")
+    tmp = tempfile.mkdtemp(prefix="planner_v11_test_ev_shift_cost_")
+    original = planner.alerting.notify.send
+    calls = []
+    planner.alerting.notify.send = lambda message, **kwargs: calls.append(message) or True
+    try:
+        requests_path = Path(tmp) / "requests.json"
+        _write_ev_request_with_baseline(requests_path)
+        outcomes = planner.send_ev_schedule_change_alerts(
+            now=now,
+            cfg=cfg,
+            active_requests=_ev_summary("2026-08-05T10:00:00+02:00", "2026-08-05T10:30:00+02:00"),
+            requests_path=requests_path,
+            alert_state_path=Path(tmp) / "alert_state.json",
+            forecast=_ev_forecast_with_cost(),
+        )
+        assert outcomes[0]["sent"] is True
+        assert calls[0].endswith("nový start je o 60 minut dříve. Odhadovaná cena: 8 Kč.")
+    finally:
+        planner.alerting.notify.send = original
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_ev_schedule_change_message_has_no_price_without_forecast_or_priced_slots():
+    cfg = _cfg()
+    now = datetime.fromisoformat("2026-08-04T00:30:00+02:00")
+    tmp = tempfile.mkdtemp(prefix="planner_v11_test_ev_shift_noprice_")
+    original = planner.alerting.notify.send
+    calls = []
+    planner.alerting.notify.send = lambda message, **kwargs: calls.append(message) or True
+    try:
+        requests_path = Path(tmp) / "requests.json"
+        alert_path = Path(tmp) / "alert_state.json"
+        _write_ev_request_with_baseline(requests_path)
+        planner.send_ev_schedule_change_alerts(
+            now=now,
+            cfg=cfg,
+            active_requests=_ev_summary("2026-08-05T10:00:00+02:00", "2026-08-05T13:00:00+02:00"),
+            requests_path=requests_path,
+            alert_state_path=alert_path,
+        )
+        planner.send_ev_schedule_change_alerts(
+            now=now + timedelta(minutes=1),
+            cfg=cfg,
+            active_requests=_ev_summary("2026-08-05T11:00:00+02:00", "2026-08-05T14:00:00+02:00"),
+            requests_path=requests_path,
+            alert_state_path=alert_path,
+            forecast={"slots": []},
+        )
+        assert len(calls) == 2
+        assert all("Odhadovaná cena" not in c for c in calls)
+        assert calls[0].endswith("nový start je o 60 minut dříve.")
+    finally:
+        planner.alerting.notify.send = original
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_ev_schedule_change_accumulates_small_shifts_against_last_announced_start():
     cfg = _cfg()
     now = datetime.fromisoformat("2026-08-04T00:30:00+02:00")

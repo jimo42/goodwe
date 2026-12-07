@@ -26,9 +26,11 @@ Vědomá zjednodušení pro v1:
   - Neprobíhá příprava/zápis near-term ECO akcí; to přijde až s executorem a
     adaptéry s read-back verifikací.
 
-VERSION = "1.10"
+VERSION = "1.11"
 
 Changelog:
+- v1.11 (2026-12-07): Append the estimated price to the "EV schedule changed"
+  notification (same estimate as the initial request confirmation).
 - v1.10 (2026-09-04): Include PV-rich EV windows in the candidate prefilter so
   later sunny windows are not excluded before full MILP evaluation.
 - v1.9 (2026-08-23): Forward the GoodWe battery-power sensor to the executor's
@@ -67,11 +69,11 @@ from pathlib import Path
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
-from lib import alerting, boiler_model, boiler_state, economics, ev_model, ev_session, load_model, optimizer, paths, pool_model, prices, request_store, weather
+from lib import alerting, boiler_model, boiler_state, economics, ev_cost, ev_model, ev_session, load_model, optimizer, paths, pool_model, prices, request_store, weather
 from lib.config import Config, ConfigError, load_config
 
 
-VERSION = "1.10"
+VERSION = "1.11"
 MODEL_VERSION = "11-planner-v1"
 SCHEMA_VERSION = 10
 EV_SCHEDULE_CHANGE_MINUTES = 60.0
@@ -1293,8 +1295,13 @@ def send_ev_schedule_change_alerts(
     alert_state_path: Path = ALERT_STATE_PATH,
     ev_session_state_path: Path = EV_SESSION_STATE_PATH,
     detected_loads_path: Path = DETECTED_LOADS_PATH,
+    forecast: Optional[dict] = None,
 ) -> list[dict]:
-    """Notify when an active EV start moves by at least the business threshold."""
+    """Notify when an active EV start moves by at least the business threshold.
+
+    `forecast` (the freshly built forecast document) is used only to append the
+    estimated price of the new window; without it the message has no price.
+    """
 
     outcomes: list[dict] = []
     for req in active_requests:
@@ -1339,11 +1346,16 @@ def send_ev_schedule_change_alerts(
             if shift_minutes < EV_SCHEDULE_CHANGE_MINUTES:
                 continue
             direction = "později" if new_start > previous_start else "dříve"
+            cost = ev_cost.estimate_ev_planned_cost_czk(
+                forecast, str(rec["recommended_start"]), str(rec["expected_end"]),
+            )
+            cost_note = f" Odhadovaná cena: {cost} Kč." if cost is not None else ""
             message = (
                 "FVE INFO: doporučený plán nabíjení auta se významně změnil. "
                 f"Nové okno: {_format_ev_alert_interval(new_start, new_end)}. "
                 f"Předchozí oznámený start byl {previous_start:%H:%M}; "
                 f"nový start je o {shift_minutes:.0f} minut {direction}."
+                f"{cost_note}"
             )
             outcome = alerting.notify_once(
                 f"planner.ev_schedule_changed.{request_id}", message,
@@ -1371,6 +1383,7 @@ def send_planner_alerts(
     active_requests: list[dict],
     requests_path: Path = REQUESTS_PATH,
     alert_state_path: Path = ALERT_STATE_PATH,
+    forecast: Optional[dict] = None,
 ) -> list[dict]:
     """Send deduplicated planner-side alerts via notify_admins.sh."""
 
@@ -1426,6 +1439,7 @@ def send_planner_alerts(
         active_requests=active_requests,
         requests_path=requests_path,
         alert_state_path=alert_state_path,
+        forecast=forecast,
     ))
 
     return outcomes
@@ -1516,7 +1530,9 @@ def run_planner(
         boiler_budget_diagnostics=boiler_budget_diagnostics,
         ev_charging_session=ev_session_state,
     )
-    alert_outcomes = send_planner_alerts(now=now, cfg=cfg, result=result, active_requests=active_summary)
+    alert_outcomes = send_planner_alerts(
+        now=now, cfg=cfg, result=result, active_requests=active_summary, forecast=doc,
+    )
     doc["alerts"] = alert_outcomes
     doc["diagnostics"]["weather_coverage"] = coverage
     atomic_write_json(output_path, doc)
