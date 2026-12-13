@@ -1,3 +1,60 @@
+## OPEN ISSUE 2026-12-13 — planner infeasible when live SoC < ~12 % (NOT FIXED, fix awaiting approval)
+
+- Incident: after the BMS replacement the battery reported `BMS: Discharge disabled` (discharge
+  limit 0 A, Standby, 0 A) at 23 % from 17:21. At 18:15–18:17 the inverter-reported SoC fell from
+  23 % to 2 % within two minutes with ~0 A current and unchanged voltage (~273 V), then
+  `BMS: Emergency charging`. The cause of this BMS behaviour is unknown (hardware/BMS, not software).
+- From 19:08 the planner is `infeasible`. `lib/optimizer.py` fixes `soc[0]` to the live SoC and
+  requires `soc >= min_soc` (20 %) in every slot, without slack. Grid charging is limited in the
+  model to ~4.77 kW (~8 percentage points per 15 min: the 10 kW inverter limit is approximated by
+  counting grid-to-battery both as import and as charge), so a live SoC below ~12 % is infeasible.
+  Measured offline with the real inputs: <= 10 % infeasible, >= 12 % optimal.
+- Consequence chain: planner keeps the last certified forecast (by design) -> it expired at 19:38
+  -> executor fail-safe from 19:41 (battery writes blocked, boiler off) -> SoC does not recover
+  (stuck at 10 % since 20:18) -> planner stays infeasible. Plus alert noise (SOC deviation,
+  forecast invalid, solver non-optimal every ~20 min) and the EV request of 19:42 (2 kWh until
+  2026-12-14 08:00) could not be confirmed ("Mimořádný přepočet se nepodařilo potvrdit").
+- Not caused by the price-downloader change (20:06): infeasibility started at 19:08, and the
+  planner reads only the primary OTE price files, which were not changed.
+- Proposed fix (needs approval): relax the SoC lower bound when the live SoC is already below
+  `min_soc` (ramp back to `min_soc` at the achievable charge rate instead of failing), so the
+  planner publishes a plan that force-charges immediately. Needs a regression test for
+  initial SoC 5 %, 10 % and 12 %. Optional: suppress duplicate alerts while the solver is non-optimal.
+- Observation: the BMS cut discharge at 23 %, above the planner's `min_soc_pct = 20`.
+
+## Update 2026-12-13 — stahování cen odolné vůči změně času (DST), posunuté `_check.csv`
+
+- Příčina: `getPricesFromENTSOE.py` dotazoval okno "půlnoc − 2 h" natvrdo, což platí jen
+  v letním čase. Po přechodu na zimní čas 2026-10-25 vracel ENTSO-E předchozí den, takže
+  všech 41 souborů `*_check.csv` od 2026-10-26 obsahovalo ceny o den dřívější (24 z 25
+  porovnaných dní přesně shodných s primárním souborem o den dřív). Navíc bez filtru vrací
+  ENTSO-E i intradenní řady (A07), které přepisovaly day-ahead (A01) ceny, a vynechává
+  pozice při nezměněné ceně (křivka A03). OTE (primární zdroj) byl správně; planner čte
+  primární soubor, takže plánování nebylo ovlivněno. Záloha se ale použije při výpadku OTE.
+- Nasazeno do `energy-prices/`: `price_common.py 1.0` (nový: okno dne a popisky slotů
+  z reálného dne `Europe/Prague`; 92 / 96 / 100 slotů), `getPricesFromENTSOE.py 2.0`
+  (okno v UTC podle skutečného dne, filtr `contract_MarketAgreement.Type=A01`, dopočet
+  vynechaných pozic z předchozí, token se nevypisuje), `getPricesFromOTE.py 2.0`
+  (očekávaný počet slotů podle dne, volitelný výstupní adresář), `download-prices.sh 1.2`
+  (validace počtu řádků podle dne, ne pevných 96), `check-power-out.sh 1.1` (bere jen první
+  řádek ceny; v 25hodinovém dni se popisky 02:xx opakují) a `test_price_downloaders.py`
+  (8 testů bez sítě).
+- Ověření: 8/8 testů; živé stažení pro 2026-03-28/29, 10-24/25/26, 12-10/13/14: OTE a
+  ENTSO-E soubory jsou shodné bajt po bajtu a počet řádků odpovídá dni (92 / 96 / 100).
+  Soubory `*_check.csv` od 2026-10-26 jsem po záloze přegeneroval; všech 41 se po opravě
+  shodovalo s primárním OTE souborem, proto byly smazány jako redundantní (stejné pravidlo
+  jako v `download-prices.sh`). Běh `download-prices.sh` po nasazení nic nezměnil.
+- Známá omezení (bez akce): `planner_v11/lib/prices.py` čte ceny podle popisku HH:MM; v
+  25hodinovém dni (příště 2027-10-31) se opakované hodiny 02:xx sloučí na druhý výskyt.
+  Historický soubor `2026-10-25.csv` má 96 řádků ze starého skriptu; není v 30denním okně
+  mediánu. Dne 2027-03-28 (92 slotů) planner funguje, `MIN_COMPLETE_DAY_SLOTS = 90`.
+- Zálohy: `backups/prices_dst_fix_20261213_200644` (skripty + 41 původních check souborů),
+  `backups/outgoing_failed_20261213.tgz` (45 trvale neodeslaných zpráv z července, fronta
+  `whatsapp-spool/outgoing-failed` je prázdná).
+- Poznámka pro provoz: po úpravě `config.toml` mezi plánovacími běhy dojde na 10–30 minut
+  k `FORECAST_CONFIG_HASH_MISMATCH` (executor přejde do fail-safe a vypne bojler). Po
+  úpravě konfigurace je dobré hned spustit `planner.py`.
+
 ## Update 2026-12-07 — odhadovaná cena ve zprávě o posunu nabíjecího okna
 
 - Požadavek: zpráva `FVE INFO: doporučený plán nabíjení auta se významně změnil...`

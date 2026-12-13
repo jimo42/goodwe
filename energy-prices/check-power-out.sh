@@ -1,4 +1,7 @@
 #!/bin/bash
+VERSION="1.1"
+# v1.1 (2026-12-13): Take only the first matching price row. On the 25-hour DST
+#   day the HH:MM labels of the repeated hour occur twice and `bc` would fail.
 SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )
 cd "$SCRIPT_DIR" || exit 1
 
@@ -51,7 +54,7 @@ if [ ! -f "$PRICES" ] || [ "$(stat -c %s "$PRICES" 2>/dev/null)" -lt 1024 ]; the
 	fi
 fi
 
-PRICE_NOW=$(cat "$PRICES" | grep ^"$HOUR_NOW"';' | cut -d\; -f2 | tr \, \. | tr -d '\r')
+PRICE_NOW=$(cat "$PRICES" | grep ^"$HOUR_NOW"';' | head -n 1 | cut -d\; -f2 | tr \, \. | tr -d '\r')
 
 echo -n "`date` - "
 
@@ -67,5 +70,4 @@ else
 	echo "Current price $PRICE_NOW higher than threshold, we can enable output to grid""$NOTIF""."
 	enable_grid_output
 fi
-
 

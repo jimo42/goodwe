@@ -1,4 +1,18 @@
 #!/usr/bin/env python3
+"""Download OTE day-ahead 15-minute prices for one local day.
+
+VERSION = "2.0"
+
+Changelog:
+- v2.0 (2026-12-13): DST-safe. The expected number of slots and the HH:MM label
+  of every position come from the real Europe/Prague day (92 / 96 / 100 slots);
+  before, exactly 96 positions were required, so the 23-hour day was rejected
+  and the 25-hour day was cut to 96 rows with wrong labels after 03:00.
+  Optional second argument selects the output directory.
+- v1.0: first version.
+
+Usage: getPricesFromOTE.py YYYY-MM-DD [OUTDIR]   (writes YYYY-MM-DD.csv)
+"""
 from __future__ import annotations
 
 import sys
@@ -8,19 +22,10 @@ from typing import Any
 
 import requests
 
+import price_common
 
+VERSION = "2.0"
 OTE_URL = "https://www.ote-cr.cz/pw-data/chart-data/01"
-EXPECTED_SLOTS = 96
-
-
-def _format_price(value: Any) -> str:
-    price = float(value)
-    return f"{price:.2f}".replace(".", ",")
-
-
-def _slot_label(position: int) -> str:
-    minutes = (position - 1) * 15
-    return f"{minutes // 60:02d}:{minutes % 60:02d}"
 
 
 def _select_price_line(payload: dict[str, Any]) -> list[dict[str, Any]]:
@@ -44,17 +49,15 @@ def _select_price_line(payload: dict[str, Any]) -> list[dict[str, Any]]:
 
     if not candidates:
         raise ValueError("OTE JSON does not contain a 15min price line")
-    if len(candidates) > 1:
-        # Keep deterministic behaviour; all current OTE payloads contain exactly one.
-        return candidates[0]
+    # Keep deterministic behaviour; all current OTE payloads contain exactly one.
     return candidates[0]
 
 
-def fetch_ote_prices(day: str) -> list[str]:
-    datetime.strptime(day, "%Y-%m-%d")
+def fetch_ote_prices(day_text: str) -> list[str]:
+    day = datetime.strptime(day_text, "%Y-%m-%d").date()
     response = requests.get(
         OTE_URL,
-        params={"report_date": day, "time_resolution": "PT15M", "language": "cs"},
+        params={"report_date": day_text, "time_resolution": "PT15M", "language": "cs"},
         timeout=30,
         headers={"User-Agent": "goodwe-price-fetch/1.0"},
     )
@@ -63,24 +66,16 @@ def fetch_ote_prices(day: str) -> list[str]:
     if not isinstance(payload, dict):
         raise ValueError("OTE response is not a JSON object")
 
-    points = _select_price_line(payload)
     by_position: dict[int, str] = {}
-    for point in points:
-        if not isinstance(point, dict):
-            continue
-        position = int(point["x"])
-        by_position[position] = _format_price(point["y"])
-
-    missing = [pos for pos in range(1, EXPECTED_SLOTS + 1) if pos not in by_position]
-    if missing:
-        raise ValueError(f"OTE price line is incomplete, missing positions: {missing[:10]}")
-
-    return [f"{_slot_label(pos)};{by_position[pos]}\n" for pos in range(1, EXPECTED_SLOTS + 1)]
+    for point in _select_price_line(payload):
+        if isinstance(point, dict):
+            by_position[int(point["x"])] = price_common.format_price(point["y"])
+    return price_common.render_csv(day, by_position)
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) != 2:
-        print("Usage: getPricesFromOTE.py YYYY-MM-DD", file=sys.stderr)
+    if len(argv) not in (2, 3):
+        print("Usage: getPricesFromOTE.py YYYY-MM-DD [OUTDIR]", file=sys.stderr)
         return 1
     day = argv[1]
     try:
@@ -89,10 +84,8 @@ def main(argv: list[str]) -> int:
         print(f"Error while fetching OTE prices for {day}: {exc}", file=sys.stderr)
         return 2
 
-    out_path = Path(f"{day}.csv")
-    tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
-    tmp_path.write_text("".join(lines), encoding="utf-8")
-    tmp_path.replace(out_path)
+    out_path = Path(argv[2] if len(argv) == 3 else ".") / f"{day}.csv"
+    price_common.write_csv_atomic(out_path, lines)
     print(f"Done: {out_path}")
     return 0
 

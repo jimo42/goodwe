@@ -1,23 +1,36 @@
 #!/bin/bash
-VERSION="1.1"
+VERSION="1.2"
+# v1.2 (2026-12-13): DST-safe validation. The expected number of rows is taken
+#   from the real Europe/Prague day (92 / 96 / 100) via price_common.py instead
+#   of a fixed 96. getPricesFromENTSOE.py/getPricesFromOTE.py 2.0 produce files
+#   with those row counts.
 # v1.1 (2026-10-19): Request next-day prices from 13:00 local time.
 set -u
 
 SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" >/dev/null 2>&1; pwd )
 cd "$SCRIPT_DIR"
 
-EXPECTED_SLOTS=96
-
 log(){
     echo "$*"
 }
 
+expected_slots(){
+    DAY="$1"
+    N=$(python3 ./price_common.py slots "$DAY" 2>/dev/null)
+    case "$N" in
+        92|96|100) echo "$N" ;;
+        *) echo 96 ;;
+    esac
+}
+
 valid_csv(){
     FILE="$1"
+    DAY="$2"
     if [ ! -s "$FILE" ]
     then
         return 1
     fi
+    EXPECTED_SLOTS=$(expected_slots "$DAY")
     awk -F';' -v expected="$EXPECTED_SLOTS" '
         BEGIN { ok=1 }
         NF != 2 { ok=0 }
@@ -48,7 +61,7 @@ fetch_ote(){
     rm -f "$CSV.tmp"
     if ./getPricesFromOTE.py "$DESIRED_DATE"
     then
-        if valid_csv "$CSV"
+        if valid_csv "$CSV" "$DESIRED_DATE"
         then
             log "OTE csv valid for $DESIRED_DATE."
             return 0
@@ -67,7 +80,7 @@ fetch_entsoe(){
     rm -f "$CHECK.tmp"
     if ./getPricesFromENTSOE.py "$DESIRED_DATE"
     then
-        if valid_csv "$CHECK"
+        if valid_csv "$CHECK" "$DESIRED_DATE"
         then
             log "ENTSO-E csv valid for $DESIRED_DATE."
             return 0
@@ -91,7 +104,7 @@ get_file(){
     fetch_ote "$DESIRED_DATE"
     OTE_RC=$?
 
-    if valid_csv "$CHECK"
+    if valid_csv "$CHECK" "$DESIRED_DATE"
     then
         log "Existing ENTSO-E check csv is valid for $DESIRED_DATE."
         ENTSOE_RC=0
@@ -101,9 +114,9 @@ get_file(){
         ENTSOE_RC=$?
     fi
 
-    if valid_csv "$CSV"
+    if valid_csv "$CSV" "$DESIRED_DATE"
     then
-        if valid_csv "$CHECK"
+        if valid_csv "$CHECK" "$DESIRED_DATE"
         then
             if diff -q "$CSV" "$CHECK" >/dev/null 2>&1
             then
@@ -116,7 +129,7 @@ get_file(){
         return 0
     fi
 
-    if valid_csv "$CHECK"
+    if valid_csv "$CHECK" "$DESIRED_DATE"
     then
         log "Primary OTE CSV missing, but ENTSO-E fallback is valid for $DESIRED_DATE."
         return 0
@@ -130,7 +143,7 @@ log "download-prices.sh version=$VERSION"
 log "$(date)"
 
 TODAY=$(date "+%Y-%m-%d" --date "today")
-if valid_csv "$TODAY.csv"
+if valid_csv "$TODAY.csv" "$TODAY"
 then
     log "Today's primary file exists and is valid."
 else
@@ -139,7 +152,7 @@ else
 fi
 
 TOMORROW=$(date "+%Y-%m-%d" --date "tomorrow")
-if valid_csv "$TOMORROW.csv"
+if valid_csv "$TOMORROW.csv" "$TOMORROW"
 then
     log "Tomorrow's primary file exists and is valid."
 else
