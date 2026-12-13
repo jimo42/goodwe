@@ -1343,3 +1343,26 @@ def test_ev_partial_session_creates_continuation_and_second_session_closes_it():
                     if item.get("continuation_of") == continuation["id"]]
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_battery_disabled_still_runs_boiler_decision_and_needs_no_battery_soc():
+    """Switch `battery_switch.py off`: executor writes no ECO plan, needs no SoC, keeps the boiler."""
+    cfg = _cfg({"battery": {"enabled": False}, "system": {"dry_run": False, "battery_write_enabled": True}})
+    now = datetime(2026, 12, 13, 22, 0, tzinfo=ZoneInfo(cfg.system.timezone))
+    forecast = _forecast(cfg, now)
+    slot = forecast["slots"][0]
+
+    writes = []
+    original = executor.execute_battery_plan
+    executor.execute_battery_plan = lambda schedules, c: writes.append(schedules) or {"status": "written"}
+    try:
+        decision = executor.decide_battery_execution(forecast, slot, cfg, forecast_valid=True, now=now)
+        invalid = executor.decide_battery_execution(forecast, slot, cfg, forecast_valid=False, now=now)
+    finally:
+        executor.execute_battery_plan = original
+
+    assert writes == []                                    # the inverter is never written
+    assert decision["status"] == "battery_disabled" and decision["execute"] is False
+    assert invalid["status"] == "battery_disabled"         # even with an invalid forecast
+    # a missing SoC is not a deviation when the battery is switched off
+    assert executor.detect_plan_deviation({"soc_start_pct": 50.0}, {}, cfg, now=now) == (False, "BATTERY_DISABLED")

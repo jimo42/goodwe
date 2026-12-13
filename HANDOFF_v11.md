@@ -1,3 +1,40 @@
+## Update 2026-12-13 (večer) — baterie dočasně vypnutá v plánování, měkké minimum SoC, přepínač
+
+- Situace: po výměně BMS (odpoledne 2026-12-13) měnič v 17:21 hlásil `BMS: Discharge
+  disabled` při 23 % a v 18:15–18:17 spadl SoC z 23 % na 2 % bez proudu a při stejném
+  napětí (~273 V), poté `BMS: Emergency charging`. Příčina v BMS není ze serveru zjistitelná;
+  uživatel to bere jako počáteční "zakoktání" nové BMS.
+- Bug v planneru (opraveno): `lib/optimizer.py` fixuje `soc[0]` na live SoC a vyžadoval
+  `soc >= min_soc` (20 %) v každém slotu bez rezervy, takže při live SoC ≤ ~10 % byl model
+  `infeasible` (nabíjení v modelu ~8 procentních bodů za 15 min). Řetěz: planner nezveřejní
+  nový plán -> poslední plán vyprší -> executor fail-safe (baterie blokována, bojler vypnut)
+  -> SoC se nezvedne -> opakované alerty a nepotvrzený EV požadavek.
+- Oprava: pokud je live SoC při startu pod `min_soc`, je minimum měkké (`soc_shortfall[t]`,
+  lexikografická fáze 1b po EV/bojler slacku a před ekonomikou). Jinak je model beze změny
+  (žádné nové proměnné). `planner.py 1.12` hlásí `optimizer_slacks.soc_shortfall_kwh` a řádek
+  v logu. Měřeno na reálných vstupech: SoC 2–11 % -> `optimal`, okamžité nabíjení ze sítě;
+  od 12 % bez deficitu.
+- Přepínač `planner_v11/battery_switch.py 1.0`: `status` (jen čte), `off`, `on`, volby
+  `--dry-run`, `--no-inverter`, `--no-replan`. `off` nastaví `[battery] enabled = false`
+  (záloha configu do `backups/config_battery_switch_*.toml`), spustí planner (aby forecast
+  nesl nový config hash; jinak by executor zůstal ve fail-safe) a nastaví měnič na GENERAL
+  s ověřením čtením zpět. ECO časovače zůstanou v měniči uložené, ale vypnuté. `on` vrátí
+  příznak a přeplánuje; executor zapíše ECO plán do 5 minut. Planner i executor dál běží
+  (bojler, EV, alerty), baterie se nepřepíná, stejně jako v posledních 2 měsících bez baterie.
+- STAV TEĎ: baterie je v planneru VYPNUTÁ (`enabled = false`), měnič je v GENERAL
+  (nebylo `ECO`). Po několika dnech, až se BMS ustálí, spustit
+  `python3 planner_v11/battery_switch.py on` a zkontrolovat první plán a SoC.
+- EV požadavek 2 kWh do 14. 12. 08:00 byl po opravě zrušen a zadán znovu stejnou cestou jako
+  wrapper (obálky do `whatsapp-spool/incoming`): okno 14. 12. 03:15–04:00, odhad 14 Kč.
+- Ověření: `py_compile`, plná sada **314/314 passed** (izolovaná kopie i produkční strom),
+  nové testy: 4 pro optimalizaci (SoC 5 %, 2 %, ≥ 20 % beze změny, EV při SoC pod minimem),
+  9 pro přepínač, 1 pro executor při vypnuté baterii. Přepínač `off` vyzkoušen na produkci.
+- Zálohy: `backups/battery_soft_floor_20261213_223042` (soubory před nasazením),
+  `backups/config_battery_switch_20261213_223143.toml` (config před vypnutím baterie).
+- Upozornění: `lib/optimizer.py`, `tests/test_optimizer.py` a `tests/run_manual.py` jsou v gitu
+  CRLF; `git diff --check` proto hlásí falešný whitespace, použít
+  `git -c core.whitespace=cr-at-eol diff --check`.
+
 ## OPEN ISSUE 2026-12-13 — planner infeasible when live SoC < ~12 % (NOT FIXED, fix awaiting approval)
 
 - Incident: after the BMS replacement the battery reported `BMS: Discharge disabled` (discharge

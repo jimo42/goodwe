@@ -31,6 +31,14 @@ Rozsah tohoto modulu:
     se skutečně (ekonomicky) dodá v rámci toho intervalu a slack při
     nedostatku (fyzická nemožnost).
 
+SoC pod minimem (2026-12-13): pokud je live SoC už při startu pod `min_soc`
+(např. reset údaje o nabití v BMS), nelze minimum splnit v prvním slotu a
+původní tvrdá podmínka `soc >= min_soc` dělala celý plán `infeasible`. V tom
+případě (a JEN v něm; jinak je model beze změny) je minimum měkké: přidají se
+proměnné `soc_shortfall[t] >= 0` a lexikografická fáze 1b minimalizuje součet
+nedostatku po fázi 1 (EV/bojler slack mají přednost) a před ekonomikou. Plán
+tak co nejdřív dobíjí na `min_soc` a zbytek horizontu je optimální jako dřív.
+
 Vědomá zjednodušení pro v1 (dokumentovaná, ne skryté zkratky):
   - SoC model BEZE ZVLÁŠTNÍ účinnosti (nominálně 1:1), viz ARCH sekce 10.4 -
     každý běh plannera se znovu ukotví na live SoC.
@@ -162,6 +170,9 @@ class OptimizerResult:
     boiler_hard_unserved_kwh: float = 0.0
     economic_objective_czk: float = 0.0
     terminal_soc_kwh: float = 0.0
+    # Součet nedostatku SoC pod `min_soc` přes všechny sloty [kWh * slot]; > 0 jen
+    # při startu pod minimem (viz docstring modulu), jinak vždy 0.
+    soc_shortfall_kwh: float = 0.0
 
 
 # Battery action labely (ARCH sekce 11 / CONTROL_LOGIC_SPEC_v10.yaml battery.actions)
@@ -229,6 +240,8 @@ def optimize(
     b = cfg.battery
     capacity_kwh = b.capacity_kwh
     min_soc_kwh = b.min_soc_pct / 100.0 * capacity_kwh
+    # Start pod minimem: minimum je pak měkké (viz docstring modulu).
+    soc_below_floor = initial_soc_kwh < min_soc_kwh - _EPS
     max_soc_pv_kwh = b.max_soc_pv_pct / 100.0 * capacity_kwh
     max_soc_grid_kwh = b.max_soc_grid_pct / 100.0 * capacity_kwh
     max_charge_energy = b.max_charge_kw * slot_hours
@@ -258,6 +271,12 @@ def optimize(
     battery_to_grid = pulp.LpVariable.dicts("battery_to_grid", idx, lowBound=0)
 
     soc = pulp.LpVariable.dicts("soc", range(n + 1), lowBound=0, upBound=capacity_kwh)
+    # Proměnné nedostatku existují JEN při startu pod minimem; jinak je model
+    # přesně ten původní (žádné nové proměnné ani omezení).
+    soc_shortfall = (
+        pulp.LpVariable.dicts("soc_shortfall", idx, lowBound=0) if soc_below_floor else {}
+    )
+    soc_shortfall_total = None
 
     boiler_phase_on = {
         (t, p): pulp.LpVariable(f"boiler_phase_{p}_on_{t}", cat=pulp.LpBinary)
@@ -342,7 +361,10 @@ def optimize(
         prob += soc[t + 1] <= max_soc_pv_kwh - (
             max_soc_pv_kwh - max_soc_grid_kwh
         ) * grid_charge_active[t]
-        prob += soc[t + 1] >= min_soc_kwh
+        if soc_below_floor:
+            prob += soc[t + 1] + soc_shortfall[t] >= min_soc_kwh
+        else:
+            prob += soc[t + 1] >= min_soc_kwh
 
         # efektivně neplacený import -> baterie se nesmí vybíjet (ARCH 10.5/11)
         if s.effective_import_nonpositive:
@@ -460,6 +482,24 @@ def optimize(
         ev_unserved_kwh + boiler_hard_unserved_kwh <= stage1_slack + _EPS,
         "stage1_slack_fix",
     )
+
+    # ========================================================================
+    # STAGE 1b (jen při startu pod minimem): co nejrychleji zpět na min_soc.
+    # EV/bojler slack z fáze 1 jsou už zafixované, tedy mají přednost.
+    # ========================================================================
+    if soc_below_floor:
+        soc_shortfall_total = pulp.lpSum(soc_shortfall.values())
+        prob.objective = soc_shortfall_total
+        result1b = solver_adapter.solve(
+            prob, cfg.solver.time_limit_seconds, cfg.solver.mip_gap
+        )
+        if not result1b.is_optimal:
+            return OptimizerResult(status=result1b.status)
+        prob += (
+            soc_shortfall_total <= pulp.value(soc_shortfall_total) + _EPS,
+            "soc_shortfall_fix",
+        )
+
     prob.objective = economic_objective
     result2 = solver_adapter.solve(
         prob, cfg.solver.time_limit_seconds, cfg.solver.mip_gap
@@ -567,4 +607,7 @@ def optimize(
         boiler_hard_unserved_kwh=pulp.value(boiler_hard_unserved_kwh),
         economic_objective_czk=stage2_objective,
         terminal_soc_kwh=pulp.value(soc[n]),
+        soc_shortfall_kwh=(
+            pulp.value(soc_shortfall_total) if soc_shortfall_total is not None else 0.0
+        ),
     )

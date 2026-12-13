@@ -256,6 +256,68 @@ def test_grid_charge_capped_at_95_percent():
 
 
 
+def _soc_pct_kwh(cfg, pct: float) -> float:
+    return pct / 100.0 * cfg.battery.capacity_kwh
+
+
+def test_start_below_min_soc_is_feasible_and_recharges_asap():
+    """Regrese 2026-12-13: live SoC 5 % (pod min 20 %) dělal plán `infeasible`.
+
+    Při startu pod minimem je minimum měkké: plán musí být `optimal`, dobíjet
+    ze sítě co nejrychleji a deficit hlásit v `soc_shortfall_kwh`."""
+    cfg = _cfg()
+    slots = [_slot(cfg, offset=i, fixed_load_kwh=0.1, price_import_spot=50.0) for i in range(8)]
+    result = opt.optimize(slots, cfg, initial_soc_kwh=_soc_pct_kwh(cfg, 5.0))
+    assert result.status == "optimal"
+    assert result.slots[0].grid_to_battery_kwh > 0.5   # nabíjí hned v prvním slotu
+    assert result.soc_shortfall_kwh > 0.0              # první slot minimum nedosáhne
+    floor = _floor_kwh(cfg)
+    assert result.slots[-1].soc_end_kwh >= floor - 1e-4  # a minimum později splní
+    # soc rostoucí: žádné vybíjení pod minimem
+    for r in result.slots:
+        assert r.battery_to_fixed_load_kwh < 1e-6
+        assert r.battery_to_grid_kwh < 1e-6
+
+
+def test_start_far_below_min_soc_reaches_floor_as_fast_as_possible():
+    cfg = _cfg()
+    slots = [_slot(cfg, offset=i, fixed_load_kwh=0.0, price_import_spot=50.0) for i in range(6)]
+    floor = _floor_kwh(cfg)
+    result = opt.optimize(slots, cfg, initial_soc_kwh=_soc_pct_kwh(cfg, 2.0))
+    assert result.status == "optimal"
+    gains = [r.soc_end_kwh - r.soc_start_kwh for r in result.slots]
+    # nabíjecí rychlost je v každém slotu, dokud se nedosáhne minima, shodná a kladná
+    assert gains[0] > 0.5 and gains[1] > 0.5
+    first_at_floor = next(i for i, r in enumerate(result.slots) if r.soc_end_kwh >= floor - 1e-4)
+    assert first_at_floor >= 1   # z 2 % se nestihne v 1. slotu
+
+
+def test_start_at_or_above_min_soc_is_unchanged_hard_floor():
+    """Bez startu pod minimem se model nemění: žádný deficit a minimum zůstává tvrdé."""
+    cfg = _cfg()
+    for pct in (20.0, 25.0, 60.0):
+        slots = [_slot(cfg, offset=i, fixed_load_kwh=0.5) for i in range(4)]
+        result = opt.optimize(slots, cfg, initial_soc_kwh=_soc_pct_kwh(cfg, pct))
+        assert result.status == "optimal", pct
+        assert result.soc_shortfall_kwh == 0.0, pct
+        for r in result.slots:
+            assert r.soc_end_kwh >= _floor_kwh(cfg) - 1e-4, pct
+
+
+def test_start_below_min_soc_still_serves_ev_request():
+    """EV slack (fáze 1) má přednost před nedostatkem SoC (fáze 1b)."""
+    cfg = _cfg()
+    slots = [_slot(cfg, offset=i, fixed_load_kwh=0.1, price_import_spot=50.0) for i in range(6)]
+    ev_req = opt.EvRequest(
+        window_start_idx=3, window_end_idx=4,
+        required_ac_kwh=1.0, planning_power_kw=cfg.ev.planning_power_kw,
+    )
+    result = opt.optimize(slots, cfg, initial_soc_kwh=_soc_pct_kwh(cfg, 8.0), ev_request=ev_req)
+    assert result.status == "optimal"
+    assert result.ev_unserved_kwh < 1e-4
+    assert sum(r.ev_delivered_kwh for r in result.slots) > 1.0 - 1e-4
+
+
 def test_ev_request_served_within_window():
     cfg = _cfg()
     slots = [_slot(cfg, offset=i, fixed_load_kwh=0.0) for i in range(3)]

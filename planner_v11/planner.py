@@ -26,9 +26,12 @@ Vědomá zjednodušení pro v1:
   - Neprobíhá příprava/zápis near-term ECO akcí; to přijde až s executorem a
     adaptéry s read-back verifikací.
 
-VERSION = "1.11"
+VERSION = "1.12"
 
 Changelog:
+- v1.12 (2026-12-13): Plan a recharge instead of failing `infeasible` when the live
+  battery SoC starts below `min_soc` (optimizer soft minimum); report the shortfall in
+  `optimizer_slacks.soc_shortfall_kwh` and in the log.
 - v1.11 (2026-12-07): Append the estimated price to the "EV schedule changed"
   notification (same estimate as the initial request confirmation).
 - v1.10 (2026-09-04): Include PV-rich EV windows in the candidate prefilter so
@@ -73,7 +76,7 @@ from lib import alerting, boiler_model, boiler_state, economics, ev_cost, ev_mod
 from lib.config import Config, ConfigError, load_config
 
 
-VERSION = "1.11"
+VERSION = "1.12"
 MODEL_VERSION = "11-planner-v1"
 SCHEMA_VERSION = 10
 EV_SCHEDULE_CHANGE_MINUTES = 60.0
@@ -1161,6 +1164,7 @@ def build_forecast_document(
         "optimizer_slacks": {
             "ev_unserved_kwh": round(result.ev_unserved_kwh, 6),
             "boiler_hard_unserved_kwh": round(result.boiler_hard_unserved_kwh, 6),
+            "soc_shortfall_kwh": round(getattr(result, "soc_shortfall_kwh", 0.0) or 0.0, 6),
         },
         "slots": slots_json,
     }
@@ -1501,6 +1505,12 @@ def run_planner(
         boiler_opportunistic_daily_limits_kwh=boiler_daily_limits,
     )
     planner_duration_seconds = time.monotonic() - started_monotonic
+    if (getattr(result, "soc_shortfall_kwh", 0.0) or 0.0) > 1e-6:
+        log(
+            "SoC baterie je pod minimem; plán dobíjí zpět "
+            f"(nedostatek {result.soc_shortfall_kwh:.2f} kWh·slot)",
+            verbose=verbose,
+        )
     if result.status != "optimal":
         send_planner_alerts(now=now, cfg=cfg, result=result, active_requests=active_summary)
         log(
