@@ -324,3 +324,120 @@ def test_completion_notification_marker_is_idempotent():
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
+
+
+def test_synthetic_session_is_rebound_to_late_request_using_its_energy_not_the_default():
+    """2026-12-15: charging started 25 s before the request was stored (synthetic 6 kWh)."""
+    start = datetime(2026, 12, 15, 13, 11, 2, tzinfo=TZ)
+    active = ev_session.update_session({}, now=start, wallbox=_wallbox(3061, 0.25))
+    assert active["request_source"] == "synthetic" and active["effective_target_kwh"] == 6.0
+    request = {
+        "id": "req-9", "required_ac_kwh": 9.0, "deadline": "2026-12-15T18:00:00+01:00",
+        "ev_schedule_notification": {
+            "last_notified_start": "2026-12-15T14:15:00+01:00",
+            "last_notified_end": "2026-12-15T17:45:00+01:00",
+        },
+    }
+    rebound = ev_session.update_session(
+        active, now=start + timedelta(minutes=5), wallbox=_wallbox(3068, 0.5), active_ev_request=request,
+    )
+    assert rebound["state"] == "ACTIVE"
+    assert rebound["session_id"] == active["session_id"]          # same physical session
+    assert rebound["request_id"] == "req-9" and rebound["request_source"] == "user"
+    assert rebound["effective_target_kwh"] == 9.0                  # from the request, not 6 kWh
+    assert rebound["requested_ac_kwh_original"] == 9.0
+    assert rebound["delivered_kwh"] == 0.5 and rebound["request_credited_kwh"] == 0.5
+    assert rebound["request_remaining_kwh"] == 8.5
+    assert rebound["rebound_from_request_id"] == active["request_id"]
+    assert rebound["accepted_window_start"] == "2026-12-15T14:15:00+01:00"
+    assert rebound["replan_required"] is True and rebound["replan_reason"] == "EV_SESSION_REBOUND"
+    assert "request_satisfied_at_rebind" not in rebound
+
+
+def test_rebind_takes_a_smaller_request_target_and_caps_a_large_one():
+    start = datetime(2026, 12, 15, 13, 0, tzinfo=TZ)
+    active = ev_session.update_session({}, now=start, wallbox=_wallbox(3000, 1.0))
+    small = ev_session.update_session(
+        dict(active), now=start + timedelta(minutes=5), wallbox=_wallbox(3000, 1.2),
+        active_ev_request={"id": "req-2", "required_ac_kwh": 2.0},
+    )
+    assert small["effective_target_kwh"] == 2.0 and small["request_remaining_kwh"] == 0.8
+    big = ev_session.update_session(
+        dict(active), now=start + timedelta(minutes=5), wallbox=_wallbox(3000, 1.2),
+        active_ev_request={"id": "req-12", "required_ac_kwh": 12.0},
+    )
+    assert big["effective_target_kwh"] == 9.0 and big["requested_ac_kwh_original"] == 12.0
+
+
+def test_rebind_flags_request_already_satisfied_and_keeps_session_active():
+    start = datetime(2026, 12, 15, 13, 0, tzinfo=TZ)
+    active = ev_session.update_session({}, now=start, wallbox=_wallbox(3000, 4.0))
+    rebound = ev_session.update_session(
+        active, now=start + timedelta(minutes=5), wallbox=_wallbox(3000, 4.3),
+        active_ev_request={"id": "req-4", "required_ac_kwh": 4.0},
+    )
+    assert rebound["state"] == "ACTIVE"                            # charging continues
+    assert rebound["request_satisfied_at_rebind"] is True
+    assert rebound["request_remaining_kwh"] == 0.0
+    assert rebound["effective_target_kwh"] == 4.0
+
+
+def test_rebind_is_idempotent_and_does_not_touch_user_or_closed_sessions():
+    start = datetime(2026, 12, 15, 13, 0, tzinfo=TZ)
+    request = {"id": "req-9", "required_ac_kwh": 9.0}
+    active = ev_session.update_session({}, now=start, wallbox=_wallbox(3000, 0.5))
+    first = ev_session.update_session(
+        active, now=start + timedelta(minutes=5), wallbox=_wallbox(3000, 0.7), active_ev_request=request,
+    )
+    first["replan_required"] = False             # executor claimed the replan
+    first["replan_claimed_at"] = "2026-12-15T13:06:00+01:00"
+    second = ev_session.update_session(
+        first, now=start + timedelta(minutes=10), wallbox=_wallbox(3000, 0.9), active_ev_request=request,
+    )
+    assert second["rebound_at"] == first["rebound_at"]             # no second rebind
+    assert second["replan_required"] is False and second["replan_claimed_at"] == first["replan_claimed_at"]
+
+    user_session = ev_session.update_session({}, now=start, wallbox=_wallbox(3000, 0.5), active_ev_request=request)
+    other = ev_session.update_session(
+        user_session, now=start + timedelta(minutes=5), wallbox=_wallbox(3000, 0.7),
+        active_ev_request={"id": "req-other", "required_ac_kwh": 3.0},
+    )
+    assert other["request_id"] == "req-9" and "rebound_at" not in other
+
+    closed = {"session_id": "ev-old", "state": "CLOSED", "request_id": "synthetic:ev-old",
+              "request_source": "synthetic", "delivered_kwh": 3.0, "effective_target_kwh": 6.0}
+    stays = ev_session.update_session(
+        closed, now=start, wallbox=_wallbox(5, 3.0), active_ev_request=request,
+    )
+    assert stays["state"] == "CLOSED" and stays["request_id"] == "synthetic:ev-old"
+
+
+def test_paused_synthetic_session_is_rebound_and_no_request_keeps_default():
+    start = datetime(2026, 12, 15, 13, 0, tzinfo=TZ)
+    active = ev_session.update_session({}, now=start, wallbox=_wallbox(3000, 2.0))
+    paused = ev_session.update_session(active, now=start + timedelta(minutes=5), wallbox=_wallbox(7, 2.0))
+    assert paused["state"] == "PAUSED"
+    # no request at all: nothing is rebound, the 6 kWh default stays
+    unchanged = ev_session.update_session(paused, now=start + timedelta(minutes=6), wallbox=_wallbox(7, 2.0))
+    assert unchanged["request_source"] == "synthetic" and unchanged["effective_target_kwh"] == 6.0
+    rebound = ev_session.update_session(
+        paused, now=start + timedelta(minutes=7), wallbox=_wallbox(7, 2.0),
+        active_ev_request={"id": "req-5", "required_ac_kwh": 5.0},
+    )
+    assert rebound["state"] == "PAUSED" and rebound["effective_target_kwh"] == 5.0
+
+
+def test_acknowledge_rebind_completion_is_one_shot():
+    now = datetime(2026, 12, 15, 13, 0, tzinfo=TZ)
+    tmp = Path(tempfile.mkdtemp(prefix="planner_v11_ev_rebind_ack_"))
+    try:
+        path = tmp / "ev.json"
+        ev_session.write_state(path, {"session_id": "ev-1", "request_satisfied_at_rebind": True})
+        other = ev_session.acknowledge_rebind_completion(path, session_id="other", now=now)
+        assert other.get("request_satisfied_at_rebind") is True
+        done = ev_session.acknowledge_rebind_completion(path, session_id="ev-1", now=now)
+        assert "request_satisfied_at_rebind" not in done and done["request_completed_at_rebind"]
+        assert ev_session.acknowledge_rebind_completion(path, session_id="ev-1", now=now) == done
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+

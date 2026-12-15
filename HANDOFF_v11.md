@@ -1,3 +1,28 @@
+## Update 2026-12-15 — nabíjení před zadáním požadavku se přiřadí k požadavku (session rebind)
+
+- Incident: wallbox začal nabíjet 2026-12-15 13:11:02, požadavek (9 kWh do 18:00) se uložil
+  až 13:11:27. Session vznikla bez požadavku jako `synthetic` s defaultním cílem 6 kWh a
+  s požadavkem se už nikdy nesvázala. Planner proto nezamkl okno, plánoval požadavek znovu
+  od 14:15 a hlásil ho jako nesplnitelný (`FVE ALERT` 15:08 a 16:08, worker 16:03).
+- Co už existovalo (ověřeno): executor čte wallbox v každém 5min běhu, a pokud není aktivní
+  požadavek, session dostane syntetický cíl `SYNTHETIC_TARGET_KWH = 6.0`.
+- Oprava `lib/ev_session.py 1.7`, `executor.py 3.6`: v každém běhu se běžící syntetická
+  session (ACTIVE i PAUSED) převáže na skutečný aktivní EV požadavek. Cílová energie se
+  bere Z POŽADAVKU (ne default 6 kWh; strop 9 kWh, původní hodnota zůstane v
+  `requested_ac_kwh_original`), už dodaná energie se započítá, session zůstane stejná
+  (`session_id`), nastaví se `replan_required` (`EV_SESSION_REBOUND`) a převezme se
+  oznámené okno. Převázání je jednorázové (idempotentní), uživatelské ani CLOSED session
+  se nemění.
+- Pokud už dodaná energie požadavek pokrývá, session nastaví `request_satisfied_at_rebind`
+  a executor požadavek hned označí `completed` (`completion_reason =
+  ev_already_delivered_at_rebind`) PŘED spuštěním replanu; nabíjení se nepřerušuje, běžný
+  konec session, zpráva a cena následují jako dosud.
+- Ověření: plná sada **322/322** (izolovaná kopie i produkce), 8 nových testů (převázání,
+  cíl z požadavku, malý/velký cíl, splněno při převázání, idempotence, PAUSED, bez
+  požadavku zůstává default, dokončení požadavku v executoru). Na reálném stavu v 17:06
+  se session převázala (`synthetic` -> `3e7eccc1…`, cíl 9 kWh, dodáno 8,91 kWh).
+- Záloha před nasazením: `backups/ev_session_rebind_20261215_170427`.
+
 ## Update 2026-12-13 (večer) — baterie dočasně vypnutá v plánování, měkké minimum SoC, přepínač
 
 - Situace: po výměně BMS (odpoledne 2026-12-13) měnič v 17:21 hlásil `BMS: Discharge

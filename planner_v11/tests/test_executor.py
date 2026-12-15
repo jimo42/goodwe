@@ -1366,3 +1366,60 @@ def test_battery_disabled_still_runs_boiler_decision_and_needs_no_battery_soc():
     assert invalid["status"] == "battery_disabled"         # even with an invalid forecast
     # a missing SoC is not a deviation when the battery is switched off
     assert executor.detect_plan_deviation({"soc_start_pct": 50.0}, {}, cfg, now=now) == (False, "BATTERY_DISABLED")
+
+
+def _rebind_fixture(tmp: Path, *, delivered: float, required: float):
+    """Synthetic session (6 kWh default) that gets a real request; returns the paths and state."""
+    now = datetime(2026, 12, 15, 13, 20, tzinfo=ZoneInfo("Europe/Prague"))
+    requests_path = tmp / "requests.json"
+    session_path = tmp / "ev_session.json"
+    requests_path.write_text(json.dumps({"schema_version": 10, "requests": [{
+        "id": "req-1", "request_id": "req-1", "type": "ev_charge", "status": "active",
+        "required_ac_kwh": required, "deadline": "2026-12-15T18:00:00+01:00",
+        "created_at": "2026-12-15T13:11:27+01:00",
+    }]}), encoding="utf-8")
+    wallbox = {"available": True, "charging_power_w": 3000.0, "charging_energy_kwh": delivered, "source": "salia.chargedata"}
+    started = executor.ev_session.update_session({}, now=now - timedelta(minutes=10), wallbox=dict(wallbox, charging_energy_kwh=0.2))
+    executor.ev_session.write_state(session_path, started)
+    state = executor.ev_session.update_persisted_session(
+        session_path, now=now, wallbox=wallbox,
+        active_ev_request=executor.active_ev_request(now, requests_path),
+    )
+    return now, requests_path, session_path, state
+
+
+def test_rebound_session_with_energy_already_delivered_completes_request_and_keeps_charging():
+    tmp = Path(tempfile.mkdtemp(prefix="planner_v11_ev_rebind_done_"))
+    try:
+        now, requests_path, session_path, state = _rebind_fixture(tmp, delivered=4.5, required=4.0)
+        assert state["request_satisfied_at_rebind"] is True and state["state"] == "ACTIVE"
+        after = executor.complete_request_satisfied_at_rebind(
+            state, now=now, session_path=session_path, requests_path=requests_path,
+        )
+        request = json.loads(requests_path.read_text(encoding="utf-8"))["requests"][0]
+        assert request["status"] == "completed"
+        assert request["completion_reason"] == "ev_already_delivered_at_rebind"
+        assert request["completed_kwh"] == 4.5 and request["completed_by_session_id"] == state["session_id"]
+        assert after["state"] == "ACTIVE"                          # the charging continues
+        assert "request_satisfied_at_rebind" not in after and after["request_completed_at_rebind"]
+        # one-shot: a second executor run changes nothing
+        again = executor.complete_request_satisfied_at_rebind(
+            after, now=now + timedelta(minutes=5), session_path=session_path, requests_path=requests_path,
+        )
+        assert again == after
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_rebound_session_with_energy_still_missing_leaves_request_active():
+    tmp = Path(tempfile.mkdtemp(prefix="planner_v11_ev_rebind_open_"))
+    try:
+        now, requests_path, session_path, state = _rebind_fixture(tmp, delivered=1.0, required=9.0)
+        assert state["effective_target_kwh"] == 9.0 and not state.get("request_satisfied_at_rebind")
+        after = executor.complete_request_satisfied_at_rebind(
+            state, now=now, session_path=session_path, requests_path=requests_path,
+        )
+        request = json.loads(requests_path.read_text(encoding="utf-8"))["requests"][0]
+        assert request["status"] == "active" and after == state
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)

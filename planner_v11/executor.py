@@ -20,6 +20,9 @@ Autoritativní zdroje:
      realtime ekonomika rozšířit jen při bezpečném fázovém headroomu.
 
 Changelog:
+- v3.6 (2026-12-15): A running synthetic EV session is rebound to a real request that arrives
+  later (`ev_session` 1.7); if the already delivered energy covers the request, the request
+  is marked completed while charging continues.
 - v3.5 (2026-10-23): Store numeric EV completion price and delivered energy
   as dedicated JSONL fields for downstream processing.
 - v3.4 (2026-10-23): Reconstruct closed EV session grid cost from timestamped
@@ -83,7 +86,7 @@ from lib import prices as price_data
 
 
 SCHEMA_VERSION = 10
-VERSION = "3.5"
+VERSION = "3.6"
 MODEL_VERSION = "11-executor-v1"
 
 PLANNER_DIR = Path(__file__).resolve().parent
@@ -2032,6 +2035,37 @@ def active_ev_request(now: datetime, path: Path = REQUESTS_PATH) -> Optional[dic
     return None
 
 
+def complete_request_satisfied_at_rebind(
+    session_state: dict,
+    *,
+    now: datetime,
+    session_path: Path = EV_SESSION_STATE_PATH,
+    requests_path: Path = REQUESTS_PATH,
+) -> dict:
+    """Mark the EV request completed when a rebound session already delivered its energy.
+
+    The charging itself is not touched: the session stays ACTIVE and its normal closure,
+    completion message and cost still follow. The marker is one-shot (acknowledged), the
+    request completion is idempotent.
+    """
+
+    if not isinstance(session_state, dict) or not session_state.get("request_satisfied_at_rebind"):
+        return session_state
+    session_id = str(session_state.get("session_id") or "")
+    request_id = str(session_state.get("request_id") or "")
+    if not session_id or not request_id or request_id.startswith("synthetic:"):
+        return session_state
+    request_store.complete_request(
+        requests_path,
+        request_id,
+        now=now,
+        completed_kwh=float(session_state.get("delivered_kwh", 0.0) or 0.0),
+        session_id=session_id,
+        reason="ev_already_delivered_at_rebind",
+    )
+    return ev_session.acknowledge_rebind_completion(session_path, session_id=session_id, now=now)
+
+
 def trigger_ev_session_replan(
     *,
     now: datetime,
@@ -2455,6 +2489,11 @@ def run_executor(
         now=now,
         wallbox=wallbox_state,
         active_ev_request=active_ev_request(now, requests_path),
+    )
+    # A session rebound to a request whose energy was already delivered completes the request
+    # BEFORE the replan is started, so the planner sees it as done. Charging is not touched.
+    session_state = complete_request_satisfied_at_rebind(
+        session_state, now=now, session_path=ev_session_path, requests_path=requests_path,
     )
     session_replan = {"claimed": False, "started": False, "reason": session_state.get("replan_reason")}
     replan_reason = str(session_state.get("replan_reason") or "")

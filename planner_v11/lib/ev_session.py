@@ -1,8 +1,12 @@
 """Persistent physical EV charging-session state machine.
 
-VERSION = "1.6"
+VERSION = "1.7"
 
 Changelog:
+- v1.7 (2026-12-15): Rebind a running synthetic session to a real EV request that
+  arrives after charging has already started (the 6 kWh default target is replaced by the
+  energy of the request; energy already delivered counts towards it), request a replan
+  and report when the already delivered energy satisfies the request.
 - v1.6 (2026-10-05): Accumulate EV energy across wallbox counter resets
   within one physical charging session.
 - v1.5 (2026-10-02): Raise EV active-power threshold to 20 W and keep already
@@ -32,7 +36,7 @@ from typing import Any
 from . import request_store
 
 
-VERSION = "1.6"
+VERSION = "1.7"
 SCHEMA_VERSION = 1
 
 MAX_SESSION_KWH = 9.0
@@ -271,6 +275,63 @@ def _advance_low_power_session(state: dict[str, Any], *, now: datetime) -> dict[
     return state
 
 
+def _is_synthetic(state: dict[str, Any]) -> bool:
+    return (
+        state.get("request_source") == "synthetic"
+        or str(state.get("request_id") or "").startswith("synthetic:")
+    )
+
+
+def rebind_synthetic_session(
+    state: dict[str, Any],
+    active_ev_request: dict[str, Any] | None,
+    *,
+    now: datetime,
+) -> dict[str, Any]:
+    """Bind a running synthetic session to a real EV request that appeared later.
+
+    Charging often starts a moment before (or well before) the user's request is stored;
+    the session was then created with the 6 kWh default. The target is taken from the
+    request (never the default), already delivered energy is credited, the planner is
+    asked to replan and `request_satisfied_at_rebind` tells the executor that the
+    request is already covered (the charging itself continues untouched).
+    """
+
+    request_id = request_identity(active_ev_request)
+    if (
+        not request_id
+        or state.get("state") not in ACTIVE_STATES
+        or not _is_synthetic(state)
+        or request_id == state.get("request_id")
+    ):
+        return state
+
+    original, target = effective_request_target(active_ev_request)
+    delivered = max(0.0, _float(state.get("delivered_kwh")))
+    accepted_start, accepted_end = notification_window(active_ev_request)
+    stamp = _iso(now)
+    state.update({
+        "request_id": request_id,
+        "request_source": "user",
+        "requested_ac_kwh_original": round(original, 3),
+        "effective_target_kwh": round(target, 3),
+        "request_credited_kwh": round(min(delivered, target), 3),
+        "request_remaining_kwh": round(max(0.0, target - delivered), 3),
+        "rebound_from_request_id": state.get("request_id"),
+        "rebound_at": stamp,
+        "window_locked": True,
+        "accepted_window_start": accepted_start,
+        "accepted_window_end": accepted_end,
+        "replan_required": True,
+        "replan_reason": "EV_SESSION_REBOUND",
+        "replan_claimed_at": None,
+        "updated_at": stamp,
+    })
+    if target > 0.0 and delivered + 1e-6 >= target:
+        state["request_satisfied_at_rebind"] = True
+    return state
+
+
 def update_session(
     previous: dict[str, Any] | None,
     *,
@@ -283,8 +344,26 @@ def update_session(
     Unavailable API samples preserve an existing session and never advance its
     low-power timer. A continuous available low-power interval closes only when
     it is strictly longer than 30 minutes.
+
+    A running synthetic session is rebound to a real active EV request on every
+    call (see `rebind_synthetic_session`).
     """
 
+    state = _update_session_core(
+        previous, now=now, wallbox=wallbox, active_ev_request=active_ev_request,
+    )
+    # Every run: a running session that was started without a request (synthetic 6 kWh)
+    # is bound to the real request as soon as one exists.
+    return rebind_synthetic_session(state, active_ev_request, now=now)
+
+
+def _update_session_core(
+    previous: dict[str, Any] | None,
+    *,
+    now: datetime,
+    wallbox: dict[str, Any] | None,
+    active_ev_request: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     old = previous if isinstance(previous, dict) else {}
     wallbox = wallbox if isinstance(wallbox, dict) else {}
     old_state = str(old.get("state") or "IDLE")
@@ -381,6 +460,19 @@ def update_persisted_session(
         state = update_session(
             read_state(path), now=now, wallbox=wallbox, active_ev_request=active_ev_request
         )
+        write_state(path, state)
+        return state
+
+
+def acknowledge_rebind_completion(path: Path, *, session_id: str, now: datetime) -> dict[str, Any]:
+    """Clear the one-shot `request_satisfied_at_rebind` flag after the request was completed."""
+
+    with request_store.request_store_lock(path):
+        state = read_state(path)
+        if state.get("session_id") != session_id or not state.get("request_satisfied_at_rebind"):
+            return state
+        state.pop("request_satisfied_at_rebind", None)
+        state["request_completed_at_rebind"] = _iso(now)
         write_state(path, state)
         return state
 
